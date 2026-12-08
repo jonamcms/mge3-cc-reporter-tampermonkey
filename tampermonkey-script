@@ -1,0 +1,1586 @@
+// ==UserScript==
+// @name         Central Dock Cage Count Reporter
+// @namespace    central-dock-cage-reporter
+// @version      9.2.0
+// @description  Automated CPT View cage reporting with global Slack duplicate protection
+// @match        https://central-dock-toolkit.harmony.a2z.com/*
+// @grant        GM_addStyle
+// @grant        GM_xmlhttpRequest
+// @connect      central-dock-reporter.jonamcms.workers.dev
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    "use strict";
+
+    // ============================================================
+    // SINGLE INSTANCE
+    // ============================================================
+
+    const INSTANCE_KEY = "__CENTRAL_DOCK_REPORTER_V9__";
+    const PANEL_ID = "central-dock-cage-reporter-v9";
+    const TAB_ID = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+    // Cloudflare Worker configuration.
+    const WORKER_URL = "https://central-dock-reporter.jonamcms.workers.dev";
+
+// DO NOT TOUCH AT NO POINT
+    const API_TOKEN = "k1DgfdBZF03R24lghr8Vv0GajufCQdCL";
+
+    if (window[INSTANCE_KEY]) return;
+    window[INSTANCE_KEY] = true;
+
+    // Clear out any older reporter panels before adding this one.
+    [
+        "#cage-reporter-panel",
+        "#cage-reporter-panel-v5",
+        "#cage-reporter-panel-v6",
+        "#central-dock-cage-reporter-v7",
+        "#central-dock-cage-reporter-v8",
+        "#central-dock-cage-reporter-v9",
+        "#central-dock-cage-reporter"
+    ].forEach(selector => {
+        document.querySelectorAll(selector).forEach(el => el.remove());
+    });
+
+    // ============================================================
+    // STORAGE AND SETTINGS
+    // ============================================================
+
+    const SETTINGS_KEY = "centralDockReporterSettingsV8";
+    const SENT_KEY = "centralDockReporterSentV8";
+    const LOCK_KEY = "centralDockReporterLockV8";
+
+    const DEFAULT_SETTINGS = {
+        automaticReports: true,
+
+        packagesPerHour: 0,
+        packagesPerCage: 0,
+        loadRatePerLoader: 0,
+        currentLoaders: 0,
+        targetCages: 0,
+
+        dockDoorCageThreshold: 5,
+        dockDoorCptHours: 2,
+        devIntervalSeconds: 60,
+        devAutoPost: false
+    };
+
+    function loadSettings() {
+        try {
+            return {
+                ...DEFAULT_SETTINGS,
+                ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")
+            };
+        } catch {
+            return { ...DEFAULT_SETTINGS };
+        }
+    }
+
+    let settings = loadSettings();
+    let lastReport = null;
+    let activeTab = "report";
+    let reportRunning = false;
+    let observer = null;
+    let scheduleTimer = null;
+    let lastScheduledSlot = "";
+    let devToolsUnlocked = false;
+    let lastDevPostAt = 0;
+
+    // ============================================================
+    // HELPERS
+    // ============================================================
+
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    function clean(value) {
+        return String(value ?? "").replace(/\s+/g, " ").trim();
+    }
+
+    function getNumber(value) {
+        if (value == null) return null;
+
+        const match = String(value)
+            .replace(/,/g, "")
+            .match(/-?\d+(?:\.\d+)?/);
+
+        return match ? Number(match[0]) : null;
+    }
+
+    function formatNumber(value) {
+        return Number(value || 0).toLocaleString();
+    }
+
+    function escapeHtml(value) {
+        return String(value ?? "").replace(/[&<>"']/g, char => ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;"
+        })[char]);
+    }
+
+    function localDateKey(date = new Date()) {
+        const year = date.getFullYear();
+        const month = String(date.getMonth() + 1).padStart(2, "0");
+        const day = String(date.getDate()).padStart(2, "0");
+
+        return `${year}-${month}-${day}`;
+    }
+
+    function timeText(date = new Date()) {
+        return date.toLocaleTimeString([], {
+            hour: "numeric",
+            minute: "2-digit"
+        });
+    }
+
+    // ============================================================
+    // CPT VIEW DETECTION
+    // ============================================================
+
+    function findUpdateButton() {
+        const elements = [
+            ...document.querySelectorAll(
+                "button, input[type='button'], input[type='submit'], [role='button']"
+            )
+        ];
+
+        return elements.find(element => {
+            const label = clean(
+                element.innerText ||
+                element.value ||
+                element.getAttribute("aria-label") ||
+                element.title
+            );
+
+            return /^Update CPT View$/i.test(label);
+        }) || null;
+    }
+
+    function isCptView() {
+        // Only show the reporter when the real CPT View controls are on screen.
+        return Boolean(
+            findUpdateButton() &&
+            findExactText("CE Total") &&
+            findExactText("CE Loadable")
+        );
+    }
+
+    function findExactText(label) {
+        return [...document.querySelectorAll("body *")].some(element =>
+            element.children.length === 0 &&
+            clean(element.textContent).replace(/:$/, "").toLowerCase() ===
+                label.toLowerCase()
+        );
+    }
+
+    // ============================================================
+    // REFRESH CPT VIEW
+    // ============================================================
+
+    async function refreshCptView() {
+        const button = findUpdateButton();
+
+        if (!button) {
+            throw new Error(
+                'Could not find "Update CPT View". Make sure CPT View is open.'
+            );
+        }
+
+        if (button.disabled) {
+            throw new Error("Update CPT View is currently disabled.");
+        }
+
+        button.click();
+
+        // Wait a moment so the updated counts and tables have time to load.
+        await sleep(3500);
+    }
+
+    // ============================================================
+    // SUMMARY EXTRACTION
+    // ============================================================
+
+    function findSummaryValue(label) {
+        const labelElement = [...document.querySelectorAll("body *")]
+            .find(element =>
+                element.children.length === 0 &&
+                clean(element.textContent).replace(/:$/, "").toLowerCase() ===
+                    label.toLowerCase()
+            );
+
+        if (!labelElement) return null;
+
+        // Look nearby for the number that belongs to this label.
+        let parent = labelElement.parentElement;
+
+        for (let depth = 0; depth < 4 && parent; depth++) {
+            const leaves = [...parent.querySelectorAll("*")]
+                .filter(element => element.children.length === 0);
+
+            const valueElement = leaves.find(element => {
+                if (element === labelElement) return false;
+                return getNumber(clean(element.textContent)) !== null;
+            });
+
+            if (valueElement) {
+                return getNumber(valueElement.textContent);
+            }
+
+            parent = parent.parentElement;
+        }
+
+        // If the number was not inside the same group, check the next element.
+        let sibling = labelElement.nextElementSibling;
+
+        while (sibling) {
+            const result = getNumber(sibling.textContent);
+            if (result !== null) return result;
+            sibling = sibling.nextElementSibling;
+        }
+
+        return null;
+    }
+
+    function extractSummary() {
+        return {
+            ceTotal: findSummaryValue("CE Total"),
+            ceLoadable: findSummaryValue("CE Loadable"),
+            transshipTotal: findSummaryValue("Transship Total"),
+            transshipLoadable: findSummaryValue("Transship Loadable")
+        };
+    }
+
+    // ============================================================
+    // TABLE EXTRACTION
+    // ============================================================
+
+    function normalizeHeader(value) {
+        return clean(value).toLowerCase().replace(/\s+/g, " ");
+    }
+
+    function extractTables() {
+        const result = {
+            ce: [],
+            transship: []
+        };
+
+        const tables = [...document.querySelectorAll("table")];
+
+        for (const table of tables) {
+            const headerRow = [...table.querySelectorAll("tr")]
+                .find(row => row.querySelectorAll("th").length > 0);
+
+            if (!headerRow) continue;
+
+            const headers = [...headerRow.querySelectorAll("th")]
+                .map(th => normalizeHeader(th.textContent));
+
+            const index = name => headers.indexOf(name);
+
+            const columns = {
+                cpt: index("cpt"),
+                sort: index("stacking filter"),
+                staged: index("staged"),
+                stacked: index("stacked"),
+                vrids: index("vrids"),
+                doors: index("on dock doors"),
+                yard: index("in yard")
+            };
+
+            if (columns.cpt < 0 || columns.sort < 0) continue;
+
+            // Use the heading around the table to tell CE and Transship apart.
+            let sectionText = "";
+            let ancestor = table.parentElement;
+
+            for (let depth = 0; depth < 4 && ancestor; depth++) {
+                sectionText = clean(ancestor.innerText).toUpperCase();
+
+                if (
+                    sectionText.includes("TRANSSHIP LOADS") ||
+                    sectionText.includes("CUSTOMER EXPERIENCE") ||
+                    sectionText.includes("CE LOADS")
+                ) break;
+
+                ancestor = ancestor.parentElement;
+            }
+
+            const isTransship = sectionText.includes("TRANSSHIP");
+
+            const rows = [...table.querySelectorAll("tbody tr")];
+
+            for (const row of rows) {
+                const cells = [...row.querySelectorAll("td")];
+                if (!cells.length) continue;
+
+                const cell = column =>
+                    column >= 0 && cells[column]
+                        ? clean(cells[column].innerText)
+                        : "";
+
+                const cpt = cell(columns.cpt);
+                const sort = cell(columns.sort);
+
+                if (!cpt || !sort || /no data/i.test(sort)) continue;
+
+                const record = {
+                    cpt,
+                    sort,
+                    staged: getNumber(cell(columns.staged)),
+                    stacked: getNumber(cell(columns.stacked)),
+                    vrids: cell(columns.vrids),
+                    doors: cell(columns.doors),
+                    yard: cell(columns.yard)
+                };
+
+                if (isTransship) {
+                    result.transship.push(record);
+                } else {
+                    result.ce.push(record);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    // ============================================================
+    // CPT TIME / DOCK DOOR REQUIREMENTS
+    // ============================================================
+
+    function parseCpt(value) {
+        const match = clean(value).match(
+            /(\d{1,2})\/(\d{1,2})\/(\d{2,4}),?\s*(\d{1,2}):(\d{2})\s*(AM|PM)/i
+        );
+
+        if (!match) return null;
+
+        let year = Number(match[3]);
+        if (year < 100) year += 2000;
+
+        let hour = Number(match[4]);
+        const minute = Number(match[5]);
+        const meridiem = match[6].toUpperCase();
+
+        if (meridiem === "PM" && hour !== 12) hour += 12;
+        if (meridiem === "AM" && hour === 12) hour = 0;
+
+        return new Date(
+            year,
+            Number(match[1]) - 1,
+            Number(match[2]),
+            hour,
+            minute
+        );
+    }
+
+    function getDockIssues(rows) {
+        const now = Date.now();
+
+        return rows.map(row => {
+            const cptDate = parseCpt(row.cpt);
+
+            const hoursUntil = cptDate
+                ? (cptDate.getTime() - now) / 3600000
+                : null;
+
+            const noDoor = !row.doors ||
+                /^(?:-|—|none|0|n\/a|na)$/i.test(row.doors);
+
+            const staged = row.staged ?? 0;
+
+            const overThreshold =
+                staged > Number(settings.dockDoorCageThreshold);
+
+            const cptSoon =
+                hoursUntil !== null &&
+                hoursUntil >= 0 &&
+                hoursUntil <= Number(settings.dockDoorCptHours);
+
+            return {
+                ...row,
+                hoursUntil,
+                needsDoor: noDoor && (overThreshold || cptSoon)
+            };
+        })
+        .filter(row => row.needsDoor)
+        .sort((a, b) => {
+            if (a.hoursUntil === null) return 1;
+            if (b.hoursUntil === null) return -1;
+            return a.hoursUntil - b.hoursUntil;
+        });
+    }
+
+    // ============================================================
+    // ESCALATION
+    // ============================================================
+
+    function getEscalation(total) {
+        if (total <= 30) {
+            return {
+                name: "Normal Operation",
+                primary: "Dock PA",
+                notify: "No notification",
+                action: "Monitor cage flow and maintain standard staffing.",
+                response: "N/A"
+            };
+        }
+
+        if (total <= 40) {
+            return {
+                name: "Level 1",
+                primary: "Dock PA",
+                notify: "Dock Manager",
+                action: "Increase water spidering, check lanes, and ensure trailers are loaded.",
+                response: "Within 15 minutes"
+            };
+        }
+
+        if (total <= 50) {
+            return {
+                name: "Level 2",
+                primary: "Dock Manager",
+                notify: "Outbound Manager",
+                action: "Add labor to water spidering/loading and prioritize clearing cages.",
+                response: "Within 20 minutes"
+            };
+        }
+
+        if (total <= 74) {
+            return {
+                name: "Level 3",
+                primary: "Outbound Manager",
+                notify: "Senior Manager",
+                action: "Shift labor from other departments and implement the dock recovery plan.",
+                response: "Immediate"
+            };
+        }
+
+        return {
+            name: "Level 4 Critical",
+            primary: "Outbound Manager",
+            notify: "Site Lead / Senior Ops",
+            action: "Use the recovery calculator to determine loaders and implement a recovery plan.",
+            response: "Immediate"
+        };
+    }
+
+    // ============================================================
+    // RECOVERY CALCULATOR
+    // ============================================================
+
+    function calculateRecovery(total) {
+        const packagesPerHour = Number(settings.packagesPerHour);
+        const packagesPerCage = Number(settings.packagesPerCage);
+        const loadRate = Number(settings.loadRatePerLoader);
+        const loaders = Number(settings.currentLoaders);
+        const target = Number(settings.targetCages);
+
+        if (
+            packagesPerHour <= 0 ||
+            packagesPerCage <= 0 ||
+            loadRate <= 0
+        ) {
+            return { configured: false };
+        }
+
+        const fluid = packagesPerHour / packagesPerCage;
+        const capacity = loadRate * loaders;
+        const backlog = Math.max(0, total - target);
+        const netRate = capacity - fluid;
+
+        return {
+            configured: true,
+            fluid,
+            capacity,
+            backlog,
+            recoveryHours: netRate > 0 ? backlog / netRate : Infinity,
+            loadersNeeded: Math.ceil((fluid + backlog) / loadRate)
+        };
+    }
+
+    // ============================================================
+    // REPORT LABELS
+    // ============================================================
+
+    function getReportLabel(date = new Date()) {
+        switch (date.getHours()) {
+            case 8: return "Days SOS CC";
+            case 11: return "Days P2 CC";
+            case 15: return "Days P3 CC";
+            case 19: return "Days EOS CC";
+            default: return "Hourly Cage Count Report";
+        }
+    }
+
+    // ============================================================
+    // BUILD REPORT
+    // ============================================================
+
+    function buildReport() {
+        const summary = extractSummary();
+        const tables = extractTables();
+
+        const allRows = [
+            ...tables.ce,
+            ...tables.transship
+        ];
+
+        // Base the escalation level on the number of loadable cages.
+        const total =
+            (summary.ceLoadable ?? 0) +
+            (summary.transshipLoadable ?? 0);
+
+        return {
+            date: new Date(),
+            label: getReportLabel(),
+            summary,
+            tables,
+            allRows,
+            total,
+            escalation: getEscalation(total),
+            recovery: calculateRecovery(total),
+            dockIssues: getDockIssues(allRows)
+        };
+    }
+    // ============================================================
+    // BUILD SLACK MESSAGE
+    // ============================================================
+
+    function buildMessage(report) {
+        const lines = [];
+
+        lines.push(`*${report.label}*`);
+        lines.push(`Report Time: ${timeText(report.date)}`);
+
+        lines.push("");
+        lines.push("*CAGE SUMMARY*");
+        lines.push(`CE Total: ${formatNumber(report.summary.ceTotal)}`);
+        lines.push(`CE Loadable: ${formatNumber(report.summary.ceLoadable)}`);
+        lines.push(`Transship Total: ${formatNumber(report.summary.transshipTotal)}`);
+        lines.push(`Transship Loadable: ${formatNumber(report.summary.transshipLoadable)}`);
+        lines.push(`*Total Loadable Cages: ${formatNumber(report.total)}*`);
+
+        lines.push("");
+        lines.push("*ESCALATION*");
+        lines.push(`Level: ${report.escalation.name}`);
+        lines.push(`Primary: ${report.escalation.primary}`);
+        lines.push(`Notify: ${report.escalation.notify}`);
+        lines.push(`Action: ${report.escalation.action}`);
+        lines.push(`Response: ${report.escalation.response}`);
+
+        lines.push("");
+        lines.push("*DOCK DOOR REQUIREMENTS*");
+
+        if (report.dockIssues.length) {
+            report.dockIssues.forEach(row => {
+                lines.push(
+                    `• ${row.sort} | CPT: ${row.cpt} | Staged: ${row.staged} | No dock door`
+                );
+            });
+        } else {
+            lines.push("No sorts currently meet the dock-door criteria.");
+        }
+
+        lines.push("");
+        lines.push("*CE LOADS*");
+
+        if (report.tables.ce.length) {
+            report.tables.ce.forEach(row => {
+                lines.push(
+                    `• ${row.cpt} | ${row.sort} | Staged: ${row.staged ?? "N/A"} | ` +
+                    `Stacked: ${row.stacked ?? "N/A"} | VRIDs: ${row.vrids || "N/A"} | ` +
+                    `Doors: ${row.doors || "None"}`
+                );
+            });
+        } else {
+            lines.push("No CE rows detected.");
+        }
+
+        lines.push("");
+        lines.push("*TRANSSHIP LOADS*");
+
+        if (report.tables.transship.length) {
+            report.tables.transship.forEach(row => {
+                lines.push(
+                    `• ${row.cpt} | ${row.sort} | Staged: ${row.staged ?? "N/A"} | ` +
+                    `Stacked: ${row.stacked ?? "N/A"} | VRIDs: ${row.vrids || "N/A"} | ` +
+                    `Doors: ${row.doors || "None"}`
+                );
+            });
+        } else {
+            lines.push("No Transship rows detected.");
+        }
+
+        lines.push("");
+        lines.push("*RECOVERY CALCULATOR*");
+
+        if (report.recovery.configured) {
+            lines.push(`Fluid cages/hour: ${report.recovery.fluid.toFixed(2)}`);
+            lines.push(`Loader capacity/hour: ${report.recovery.capacity.toFixed(2)}`);
+            lines.push(`Backlog above target: ${report.recovery.backlog}`);
+
+            lines.push(
+                `Recovery time: ${
+                    Number.isFinite(report.recovery.recoveryHours)
+                        ? report.recovery.recoveryHours.toFixed(2) + " hours"
+                        : "Not achievable with current capacity"
+                }`
+            );
+
+            lines.push(
+                `Loaders needed for one-hour recovery: ${report.recovery.loadersNeeded}`
+            );
+        } else {
+            lines.push("Recovery settings have not been configured.");
+        }
+
+        lines.push("");
+        lines.push("_Created by Tyler · Questions/issues: @jonamcms on Slack_");
+
+        return lines.join("\n");
+    }
+
+    // ============================================================
+    // DEVELOPER PASSWORD VERIFICATION THROUGH CLOUDFLARE
+    // ============================================================
+
+    function verifyDevPassword(password) {
+        return new Promise((resolve, reject) => {
+            if (
+                !API_TOKEN ||
+                API_TOKEN === "PASTE_YOUR_CLOUDFLARE_API_TOKEN_HERE"
+            ) {
+                reject(new Error(
+                    "Add your Cloudflare API_TOKEN to the script before unlocking Developer Tools."
+                ));
+                return;
+            }
+
+            GM_xmlhttpRequest({
+                method: "POST",
+                url: WORKER_URL,
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${API_TOKEN}`
+                },
+                data: JSON.stringify({
+                    action: "verify_dev_password",
+                    password
+                }),
+                timeout: 15000,
+                onload(response) {
+                    let result;
+
+                    try {
+                        result = JSON.parse(response.responseText || "{}");
+                    } catch {
+                        reject(new Error(
+                            `Cloudflare returned an unreadable verification response (HTTP ${response.status}).`
+                        ));
+                        return;
+                    }
+
+                    if (response.status >= 200 && response.status < 300 && result.ok) {
+                        resolve(result.valid === true);
+                        return;
+                    }
+
+                    reject(new Error(
+                        result.error || `Password verification failed (HTTP ${response.status}).`
+                    ));
+                },
+                onerror() {
+                    reject(new Error(
+                        "Network error contacting Cloudflare to verify the developer password."
+                    ));
+                },
+                ontimeout() {
+                    reject(new Error(
+                        "Cloudflare password verification timed out. Try again."
+                    ));
+                }
+            });
+        });
+    }
+
+    // ============================================================
+    // SLACK PUBLISHING THROUGH CLOUDFLARE WORKER
+    // ============================================================
+
+    function publishSlack(report, source, slot) {
+        return new Promise((resolve, reject) => {
+            if (
+                !API_TOKEN ||
+                API_TOKEN === "PASTE_YOUR_CLOUDFLARE_API_TOKEN_HERE"
+            ) {
+                reject(new Error(
+                    "Add your Cloudflare API_TOKEN to the script before publishing."
+                ));
+                return;
+            }
+
+            const message = buildMessage(report);
+            const chunks = [];
+            let remaining = message;
+
+            // Split long reports into smaller messages so Slack can accept them.
+            while (remaining.length > 3500) {
+                let split = remaining.lastIndexOf("\n", 3500);
+                if (split < 500) split = 3500;
+                chunks.push(remaining.slice(0, split));
+                remaining = remaining.slice(split).trim();
+            }
+
+            if (remaining) chunks.push(remaining);
+
+            GM_xmlhttpRequest({
+                method: "POST",
+                url: WORKER_URL,
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${API_TOKEN}`
+                },
+                data: JSON.stringify({
+                    mode: source === "scheduled" ? "scheduled" : "manual",
+                    slot: source === "scheduled" ? slot : undefined,
+                    messages: chunks
+                }),
+                timeout: 60000,
+                onload(response) {
+                    let result;
+
+                    try {
+                        result = JSON.parse(response.responseText || "{}");
+                    } catch {
+                        reject(new Error(
+                            `Cloudflare returned an unreadable response (HTTP ${response.status}).`
+                        ));
+                        return;
+                    }
+
+                    if (response.status >= 200 && response.status < 300 && result.ok) {
+                        resolve(result);
+                        return;
+                    }
+
+                    if (response.status === 409 || result.duplicate) {
+                        reject(new Error(
+                            "This hourly report was already claimed by another computer. No report was sent."
+                        ));
+                        return;
+                    }
+
+                    reject(new Error(
+                        result.error || `Cloudflare publishing failed (HTTP ${response.status}).`
+                    ));
+                },
+                onerror() {
+                    reject(new Error(
+                        "Network error contacting Cloudflare. Check your connection and Worker URL."
+                    ));
+                },
+                ontimeout() {
+                    reject(new Error(
+                        "Cloudflare request timed out. Check Slack before manually retrying, in case the report was already sent."
+                    ));
+                }
+            });
+        });
+    }
+
+    // ============================================================
+    // CROSS-TAB REPORT LOCK
+    // ============================================================
+
+    function acquireLock() {
+        const now = Date.now();
+
+        try {
+            const old = JSON.parse(
+                localStorage.getItem(LOCK_KEY) || "null"
+            );
+
+            if (old && old.expires > now) return false;
+
+            const lock = {
+                owner: TAB_ID,
+                expires: now + 120000
+            };
+
+            localStorage.setItem(LOCK_KEY, JSON.stringify(lock));
+
+            const check = JSON.parse(
+                localStorage.getItem(LOCK_KEY) || "null"
+            );
+
+            return check?.owner === TAB_ID;
+        } catch {
+            return false;
+        }
+    }
+
+    function releaseLock() {
+        try {
+            const lock = JSON.parse(
+                localStorage.getItem(LOCK_KEY) || "null"
+            );
+
+            if (lock?.owner === TAB_ID) {
+                localStorage.removeItem(LOCK_KEY);
+            }
+        } catch {}
+    }
+
+    function wasSent(slot) {
+        try {
+            const sent = JSON.parse(
+                localStorage.getItem(SENT_KEY) || "{}"
+            );
+
+            return Boolean(sent[slot]);
+        } catch {
+            return false;
+        }
+    }
+
+    function markSent(slot) {
+        let sent = {};
+
+        try {
+            sent = JSON.parse(
+                localStorage.getItem(SENT_KEY) || "{}"
+            );
+        } catch {}
+
+        sent[slot] = Date.now();
+
+        const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+
+        Object.keys(sent).forEach(key => {
+            if (sent[key] < cutoff) delete sent[key];
+        });
+
+        localStorage.setItem(SENT_KEY, JSON.stringify(sent));
+    }
+
+    // ============================================================
+    // STATUS DISPLAY
+    // ============================================================
+
+    function setStatus(message, type = "") {
+        const status = document.querySelector(
+            `#${PANEL_ID} #cr-status`
+        );
+
+        if (!status) return;
+
+        status.className = `cr-status ${type}`;
+        status.textContent = message;
+    }
+
+    // ============================================================
+    // REPORT RUNNER
+    // ============================================================
+
+    async function runReport(source = "manual") {
+        if (reportRunning) return;
+
+        if (!isCptView()) {
+            setStatus("Open CPT View before running a report.", "warning");
+            return;
+        }
+
+        reportRunning = true;
+        let slot = null;
+        let lockAcquired = false;
+
+        setStatus("Updating CPT View...", "working");
+
+        try {
+            lockAcquired = acquireLock();
+
+            if (!lockAcquired) {
+                throw new Error("Another tab is currently running a report.");
+            }
+
+            if (source === "scheduled") {
+                const now = new Date();
+
+                slot = `${localDateKey(now)}-${now.getHours()}`;
+
+                if (wasSent(slot)) {
+                    setStatus("This hourly report has already been sent.", "warning");
+                    return;
+                }
+            }
+
+            await refreshCptView();
+
+            const report = buildReport();
+
+            lastReport = report;
+            showReportDetails();
+
+            if (
+                report.summary.ceTotal === null &&
+                report.summary.ceLoadable === null &&
+                report.summary.transshipTotal === null &&
+                report.summary.transshipLoadable === null
+            ) {
+                throw new Error("Could not read the cage summary from CPT View.");
+            }
+
+            setStatus("Sending report to Slack...", "working");
+
+            await publishSlack(report, source, slot);
+
+            if (source === "scheduled" && slot) {
+                markSent(slot);
+            }
+
+            setStatus("Report successfully published.", "success");
+
+        } catch (error) {
+            console.error("[Cage Count Reporter]", error);
+            setStatus(error.message || "Report failed.", "error");
+
+        } finally {
+            if (lockAcquired) releaseLock();
+            reportRunning = false;
+        }
+    }
+
+    // ============================================================
+    // HOURLY SCHEDULER
+    // ============================================================
+
+    function checkSchedule() {
+        if (!isCptView()) return;
+
+        // Test posts use the manual route, so they do not take the normal hourly slot.
+        if (devToolsUnlocked && settings.devAutoPost) {
+            const intervalMs = Math.max(5, Number(settings.devIntervalSeconds) || 60) * 1000;
+
+            if (Date.now() - lastDevPostAt >= intervalMs) {
+                lastDevPostAt = Date.now();
+                runReport("dev");
+            }
+
+            return;
+        }
+
+        if (!settings.automaticReports) return;
+
+        const now = new Date();
+        if (now.getMinutes() !== 0) return;
+
+        const slot = `${localDateKey(now)}-${now.getHours()}`;
+        if (slot === lastScheduledSlot || wasSent(slot)) return;
+
+        lastScheduledSlot = slot;
+        runReport("scheduled");
+    }
+
+    // ============================================================
+    // UI STYLES
+    // ============================================================
+
+    GM_addStyle(`
+        #${PANEL_ID} {
+            position: fixed;
+            right: 12px;
+            bottom: 12px;
+            width: 390px;
+            max-height: 82vh;
+            z-index: 2147483647;
+            background: white;
+            color: #202124;
+            border: 1px solid #aeb8c2;
+            border-radius: 10px;
+            box-shadow: 0 5px 25px rgba(0,0,0,.35);
+            font: 13px Arial, sans-serif;
+            overflow: hidden;
+        }
+
+        #${PANEL_ID} * { box-sizing: border-box; }
+
+        #${PANEL_ID} .cr-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 15px;
+            background: #232f3e;
+            color: white;
+            font-size: 17px;
+            font-weight: bold;
+        }
+
+        #${PANEL_ID} button {
+            cursor: pointer;
+            font-family: inherit;
+        }
+
+        #${PANEL_ID} .cr-min {
+            color: white;
+            border: 0;
+            background: transparent;
+            font-size: 20px;
+        }
+
+        #${PANEL_ID} .cr-tabs {
+            display: flex;
+            background: #f2f3f5;
+            border-bottom: 1px solid #ddd;
+        }
+
+        #${PANEL_ID} .cr-tab {
+            flex: 1;
+            padding: 14px;
+            border: 0;
+            font-weight: bold;
+            font-size: 15px;
+            color: #444;
+            background: transparent;
+        }
+
+        #${PANEL_ID} .cr-tab.active {
+            color: #146eb4;
+            background: white;
+            border-bottom: 3px solid #146eb4;
+        }
+
+        #${PANEL_ID} .cr-body {
+            padding: 14px;
+            max-height: calc(82vh - 110px);
+            overflow-y: auto;
+        }
+
+        #${PANEL_ID} .cr-status {
+            background: #edf0f2;
+            border-radius: 5px;
+            padding: 10px;
+            margin-bottom: 12px;
+        }
+
+        #${PANEL_ID} .cr-status.success { background: #e4f4e8; color: #176b31; }
+        #${PANEL_ID} .cr-status.error { background: #fde8e7; color: #a12622; }
+        #${PANEL_ID} .cr-status.warning { background: #fff4d6; color: #765600; }
+        #${PANEL_ID} .cr-status.working { background: #e7f1fb; color: #14558a; }
+
+        #${PANEL_ID} .cr-actions {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+
+        #${PANEL_ID} .cr-primary,
+        #${PANEL_ID} .cr-secondary {
+            flex: 1;
+            border: 0;
+            border-radius: 5px;
+            padding: 12px 8px;
+            font-size: 14px;
+            font-weight: bold;
+        }
+
+        #${PANEL_ID} .cr-primary {
+            color: white;
+            background: #146eb4;
+        }
+
+        #${PANEL_ID} .cr-secondary {
+            color: #222;
+            background: #e7e9ec;
+        }
+
+        #${PANEL_ID} .cr-section {
+            border-top: 1px solid #e0e0e0;
+            padding-top: 11px;
+            margin-top: 12px;
+        }
+
+        #${PANEL_ID} h4 {
+            margin: 0 0 8px;
+            font-size: 14px;
+        }
+
+        #${PANEL_ID} .cr-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 4px 0;
+        }
+
+        #${PANEL_ID} .cr-muted { color: #666; }
+
+        #${PANEL_ID} label {
+            display: block;
+            margin: 10px 0 5px;
+            font-weight: bold;
+        }
+
+        #${PANEL_ID} input[type="text"],
+        #${PANEL_ID} input[type="password"],
+        #${PANEL_ID} input[type="number"] {
+            width: 100%;
+            padding: 9px;
+            border: 1px solid #bbb;
+            border-radius: 4px;
+        }
+
+        #${PANEL_ID} .cr-footer {
+            text-align: center;
+            font-size: 10px;
+            color: #777;
+            padding: 12px 0 2px;
+        }
+
+        #${PANEL_ID}.minimized {
+            width: 220px;
+            max-height: none;
+        }
+
+        #${PANEL_ID}.minimized .cr-tabs,
+        #${PANEL_ID}.minimized .cr-body {
+            display: none;
+        }
+    `);
+
+    // ============================================================
+    // UI CREATION
+    // ============================================================
+
+    function createPanel() {
+        if (document.getElementById(PANEL_ID)) return;
+
+        const panel = document.createElement("div");
+        panel.id = PANEL_ID;
+
+        panel.innerHTML = `
+            <div class="cr-head">
+                <span>Cage Count Reporter</span>
+                <button class="cr-min" type="button">−</button>
+            </div>
+
+            <div class="cr-tabs">
+                <button class="cr-tab active" data-tab="report">Report</button>
+                <button class="cr-tab" data-tab="settings">Settings</button>
+            </div>
+
+            <div class="cr-body" id="cr-body"></div>
+        `;
+
+        document.body.appendChild(panel);
+
+        panel.querySelector(".cr-min").addEventListener("click", () => {
+            panel.classList.toggle("minimized");
+        });
+
+        panel.querySelectorAll(".cr-tab").forEach(button => {
+            button.addEventListener("click", () => {
+                activeTab = button.dataset.tab;
+                renderTabs();
+            });
+        });
+
+        renderTabs();
+    }
+
+    function renderTabs() {
+        const panel = document.getElementById(PANEL_ID);
+        if (!panel) return;
+
+        panel.querySelectorAll(".cr-tab").forEach(button => {
+            button.classList.toggle(
+                "active",
+                button.dataset.tab === activeTab
+            );
+        });
+
+        if (activeTab === "settings") {
+            renderSettings();
+        } else {
+            renderReport();
+        }
+    }
+
+    // ============================================================
+    // REPORT TAB
+    // ============================================================
+
+    function renderReport() {
+        const body = document.querySelector(
+            `#${PANEL_ID} #cr-body`
+        );
+
+        if (!body) return;
+
+        body.innerHTML = `
+            <div class="cr-status" id="cr-status">
+                Ready. CPT View detected.
+            </div>
+
+            <div class="cr-actions">
+                <button class="cr-primary" id="cr-publish">Publish Now</button>
+                <button class="cr-secondary" id="cr-refresh">Refresh Data</button>
+            </div>
+
+            <div id="cr-details">
+                <div class="cr-muted">
+                    Click Refresh Data to read the current cage counts.
+                </div>
+            </div>
+
+            <div class="cr-footer">
+                Created by Tyler · Questions/issues: @jonamcms on Slack
+            </div>
+        `;
+
+        body.querySelector("#cr-publish").addEventListener("click", () => {
+            runReport("manual");
+        });
+
+        body.querySelector("#cr-refresh").addEventListener("click", async () => {
+            try {
+                setStatus("Updating CPT View...", "working");
+
+                await refreshCptView();
+
+                lastReport = buildReport();
+                showReportDetails();
+
+                setStatus("CPT View data refreshed.", "success");
+
+            } catch (error) {
+                setStatus(error.message, "error");
+            }
+        });
+
+        if (lastReport) showReportDetails();
+    }
+
+    // ============================================================
+    // SETTINGS TAB
+    // ============================================================
+
+    function renderSettings() {
+        const body = document.querySelector(
+            `#${PANEL_ID} #cr-body`
+        );
+
+        if (!body) return;
+
+        body.innerHTML = `
+            <div class="cr-section">
+                <h4>Automatic Reports</h4>
+
+                <label>
+                    <input id="cr-auto" type="checkbox">
+                    Enable hourly automatic reports
+                </label>
+
+                <div class="cr-muted">
+                    Runs at the top of each hour while CPT View is open.
+                </div>
+            </div>
+
+            <div class="cr-section">
+                <h4>Recovery Calculator</h4>
+
+                <label>Packages per hour</label>
+                <input id="cr-pph" type="number" min="0">
+
+                <label>Packages per cage</label>
+                <input id="cr-ppc" type="number" min="0">
+
+                <label>Cages loaded per loader per hour</label>
+                <input id="cr-loadrate" type="number" min="0" step="0.1">
+
+                <label>Current loaders</label>
+                <input id="cr-loaders" type="number" min="0">
+
+                <label>Target cages</label>
+                <input id="cr-target" type="number" min="0">
+            </div>
+
+            <div class="cr-section">
+                <h4>Dock Door Rules</h4>
+
+                <label>Cage threshold (greater than)</label>
+                <input id="cr-threshold" type="number" min="0">
+
+                <label>CPT window (hours)</label>
+                <input id="cr-window" type="number" min="0" step="0.5">
+            </div>
+
+            <div class="cr-section">
+                <h4>Developer Tools</h4>
+                <div class="cr-muted">Unlock the testing controls to send reports on a short timer.</div>
+                <label for="cr-dev-password">Developer password</label>
+                <input id="cr-dev-password" type="password" autocomplete="off" placeholder="Enter password">
+                <div class="cr-actions" style="margin-top:8px">
+                    <button class="cr-secondary" id="cr-dev-unlock" type="button">Unlock</button>
+                    <button class="cr-secondary" id="cr-dev-lock" type="button">Lock</button>
+                </div>
+                <div id="cr-dev-controls" style="display:none">
+                    <label>
+                        <input id="cr-dev-auto" type="checkbox">
+                        Enable test auto-posting
+                    </label>
+                    <label for="cr-dev-interval">Post every (seconds)</label>
+                    <input id="cr-dev-interval" type="number" min="5" max="86400" step="1">
+                    <div class="cr-muted">Minimum 5 seconds. Test posts use manual publishing and do not use the shared hourly duplicate check.</div>
+                </div>
+                <div id="cr-dev-status" class="cr-muted"></div>
+            </div>
+
+            <div class="cr-actions">
+                <button class="cr-primary" id="cr-save">Save Settings</button>
+            </div>
+
+            <div id="cr-save-status" class="cr-muted"></div>
+
+            <div class="cr-footer">
+                Created by Tyler · Questions/issues: @jonamcms on Slack
+            </div>
+        `;
+
+        body.querySelector("#cr-auto").checked = settings.automaticReports;
+
+        body.querySelector("#cr-pph").value = settings.packagesPerHour;
+        body.querySelector("#cr-ppc").value = settings.packagesPerCage;
+        body.querySelector("#cr-loadrate").value = settings.loadRatePerLoader;
+        body.querySelector("#cr-loaders").value = settings.currentLoaders;
+        body.querySelector("#cr-target").value = settings.targetCages;
+
+        body.querySelector("#cr-threshold").value = settings.dockDoorCageThreshold;
+        body.querySelector("#cr-window").value = settings.dockDoorCptHours;
+        body.querySelector("#cr-dev-interval").value = settings.devIntervalSeconds;
+        body.querySelector("#cr-dev-auto").checked = settings.devAutoPost;
+        body.querySelector("#cr-dev-controls").style.display = devToolsUnlocked ? "block" : "none";
+        body.querySelector("#cr-dev-status").textContent = devToolsUnlocked
+            ? "Developer tools are unlocked for this tab."
+            : "Developer tools are locked.";
+
+        body.querySelector("#cr-dev-unlock").addEventListener("click", async () => {
+            const passwordInput = body.querySelector("#cr-dev-password");
+            const unlockButton = body.querySelector("#cr-dev-unlock");
+            const status = body.querySelector("#cr-dev-status");
+            const entered = passwordInput.value;
+
+            if (!entered) {
+                status.textContent = "Enter the developer password first.";
+                return;
+            }
+
+            unlockButton.disabled = true;
+            status.textContent = "Verifying password with Cloudflare...";
+
+            try {
+                const valid = await verifyDevPassword(entered);
+
+                if (!valid) {
+                    devToolsUnlocked = false;
+                    body.querySelector("#cr-dev-controls").style.display = "none";
+                    status.textContent = "That password is not correct.";
+                    return;
+                }
+
+                devToolsUnlocked = true;
+                body.querySelector("#cr-dev-controls").style.display = "block";
+                status.textContent = "Developer tools unlocked for this tab.";
+
+            } catch (error) {
+                devToolsUnlocked = false;
+                body.querySelector("#cr-dev-controls").style.display = "none";
+                status.textContent = error.message || "Could not verify the developer password.";
+
+            } finally {
+                passwordInput.value = "";
+                unlockButton.disabled = false;
+            }
+        });
+
+        body.querySelector("#cr-dev-lock").addEventListener("click", () => {
+            devToolsUnlocked = false;
+            settings.devAutoPost = false;
+            body.querySelector("#cr-dev-auto").checked = false;
+            body.querySelector("#cr-dev-controls").style.display = "none";
+            body.querySelector("#cr-dev-status").textContent = "Developer tools locked.";
+            localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+        });
+
+        body.querySelector("#cr-save").addEventListener("click", () => {
+            settings = {
+                automaticReports: body.querySelector("#cr-auto").checked,
+
+                packagesPerHour: Number(body.querySelector("#cr-pph").value),
+                packagesPerCage: Number(body.querySelector("#cr-ppc").value),
+                loadRatePerLoader: Number(body.querySelector("#cr-loadrate").value),
+                currentLoaders: Number(body.querySelector("#cr-loaders").value),
+                targetCages: Number(body.querySelector("#cr-target").value),
+
+                dockDoorCageThreshold: Number(body.querySelector("#cr-threshold").value),
+                dockDoorCptHours: Number(body.querySelector("#cr-window").value),
+                devIntervalSeconds: devToolsUnlocked
+                    ? Math.min(86400, Math.max(5, Number(body.querySelector("#cr-dev-interval").value) || 60))
+                    : settings.devIntervalSeconds,
+                devAutoPost: devToolsUnlocked
+                    ? body.querySelector("#cr-dev-auto").checked
+                    : settings.devAutoPost
+            };
+
+            localStorage.setItem(
+                SETTINGS_KEY,
+                JSON.stringify(settings)
+            );
+
+            body.querySelector("#cr-save-status").textContent =
+                "Settings saved successfully.";
+        });
+    }
+
+    // ============================================================
+    // REPORT DISPLAY
+    // ============================================================
+
+    function showReportDetails() {
+        const target = document.querySelector(
+            `#${PANEL_ID} #cr-details`
+        );
+
+        if (!target || !lastReport) return;
+
+        const report = lastReport;
+
+        const recoveryHtml = report.recovery.configured
+            ? `
+                <div class="cr-row"><span>Fluid cages/hour</span><b>${report.recovery.fluid.toFixed(2)}</b></div>
+                <div class="cr-row"><span>Loader capacity/hour</span><b>${report.recovery.capacity.toFixed(2)}</b></div>
+                <div class="cr-row"><span>Backlog above target</span><b>${report.recovery.backlog}</b></div>
+                <div class="cr-row"><span>Loaders for 1-hour recovery</span><b>${report.recovery.loadersNeeded}</b></div>
+                <div class="cr-row"><span>Recovery time</span><b>${
+                    Number.isFinite(report.recovery.recoveryHours)
+                        ? report.recovery.recoveryHours.toFixed(2) + " hours"
+                        : "Not achievable"
+                }</b></div>
+            `
+            : `<div class="cr-muted">Configure recovery settings to calculate.</div>`;
+
+        const doorHtml = report.dockIssues.length
+            ? report.dockIssues.map(row => `
+                <div class="cr-row">
+                    <span>${escapeHtml(row.sort)} — ${escapeHtml(row.cpt)}</span>
+                    <b>Needs door</b>
+                </div>
+            `).join("")
+            : `<div class="cr-muted">No dock-door issues detected.</div>`;
+
+        function tableHtml(rows) {
+            return rows.length
+                ? rows.map(row => `
+                    <div class="cr-row">
+                        <span>${escapeHtml(row.sort)} — ${escapeHtml(row.cpt)}</span>
+                        <b>${row.staged ?? "N/A"} staged</b>
+                    </div>
+                `).join("")
+                : `<div class="cr-muted">No rows detected.</div>`;
+        }
+
+        target.innerHTML = `
+            <div class="cr-section">
+                <h4>${escapeHtml(report.label)}</h4>
+                <div class="cr-muted">Last refreshed: ${timeText(report.date)}</div>
+            </div>
+
+            <div class="cr-section">
+                <h4>Cage Summary</h4>
+                <div class="cr-row"><span>CE Total</span><b>${formatNumber(report.summary.ceTotal)}</b></div>
+                <div class="cr-row"><span>CE Loadable</span><b>${formatNumber(report.summary.ceLoadable)}</b></div>
+                <div class="cr-row"><span>Transship Total</span><b>${formatNumber(report.summary.transshipTotal)}</b></div>
+                <div class="cr-row"><span>Transship Loadable</span><b>${formatNumber(report.summary.transshipLoadable)}</b></div>
+                <div class="cr-row"><strong>Total Loadable Cages</strong><strong>${formatNumber(report.total)}</strong></div>
+            </div>
+
+            <div class="cr-section">
+                <h4>Escalation: ${escapeHtml(report.escalation.name)}</h4>
+                <div class="cr-row"><span>Primary</span><b>${escapeHtml(report.escalation.primary)}</b></div>
+                <div class="cr-row"><span>Notify</span><b>${escapeHtml(report.escalation.notify)}</b></div>
+                <div>${escapeHtml(report.escalation.action)}</div>
+                <div class="cr-muted">Response: ${escapeHtml(report.escalation.response)}</div>
+            </div>
+
+            <div class="cr-section">
+                <h4>Dock Door Requirements (${report.dockIssues.length})</h4>
+                ${doorHtml}
+            </div>
+
+            <div class="cr-section">
+                <h4>CE Loads (${report.tables.ce.length})</h4>
+                ${tableHtml(report.tables.ce)}
+            </div>
+
+            <div class="cr-section">
+                <h4>Transship Loads (${report.tables.transship.length})</h4>
+                ${tableHtml(report.tables.transship)}
+            </div>
+
+            <div class="cr-section">
+                <h4>Recovery Calculator</h4>
+                ${recoveryHtml}
+            </div>
+        `;
+    }
+
+    // ============================================================
+    // PANEL LIFECYCLE
+    // ============================================================
+
+    function ensurePanel() {
+        if (!document.body) return;
+
+        if (!isCptView()) {
+            document.getElementById(PANEL_ID)?.remove();
+            return;
+        }
+
+        const panels = [
+            ...document.querySelectorAll(`#${PANEL_ID}`)
+        ];
+
+        panels.slice(1).forEach(panel => panel.remove());
+
+        if (!panels.length) {
+            createPanel();
+        }
+    }
+
+    function start() {
+        ensurePanel();
+
+        observer = new MutationObserver(() => {
+            ensurePanel();
+        });
+
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true
+        });
+
+        scheduleTimer = setInterval(() => {
+            ensurePanel();
+            checkSchedule();
+        }, 1000);
+    }
+
+    // ============================================================
+    // START
+    // ============================================================
+
+    start();
+
+})();
